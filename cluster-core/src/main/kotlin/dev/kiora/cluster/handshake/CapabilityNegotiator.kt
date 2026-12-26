@@ -93,12 +93,12 @@ object CapabilityNegotiator {
     }
 
     /**
-     * 响应方视角的协商结果：对端（发起方）能承接的 skill / MIME。
-     * 发起方没有 skill 时返回 null —— 响应方不得向它分派任何任务，沿用 agreed（其 skillIds 为空）。
+     * 响应方视角的协商结果：对端（发起方）能承接的 skill / MIME / 并发度。
+     * 必须无条件翻转 —— 发起方没有 skill 时 skillIds 为空（响应方不得向它分派任何任务）；
+     * 若在此沿用 agreed（那是本端自己的能力），响应方会误以为对端能承接本端的 skill。
      */
     fun mirror(proposal: NegotiationProposal, agreed: AgreedCapabilities): AgreedCapabilities =
-        if (proposal.initiatorSkillIds.isEmpty()) agreed
-        else agreed.mirrored(
+        agreed.mirrored(
             proposal.initiatorSkillIds, proposal.initiatorInputModes, proposal.initiatorOutputModes,
             proposal.initiatorMaxParallelTasks,
         )

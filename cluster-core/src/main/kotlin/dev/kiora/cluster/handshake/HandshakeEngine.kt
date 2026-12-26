@@ -112,8 +112,15 @@ class HandshakeEngine(
 
     private suspend fun onHello(handle: PeerHandle, f: ClusterFrame): List<Action> {
         val hello: HelloBody = f.bodyAs()
-        val peer = registry.find(handle.deviceId)
-            ?: return reject(handle, f.session, RejectCode.PEER_GONE, "unknown peer")
+        // 对端的 Beacon 与它的 HELLO 可能几乎同时到达，而本端处理两者的协程没有先后保证：
+        // 先给 Beacon 一点时间落表，避免把「还没来得及认识」误判成 PEER_GONE 而互相拒绝。
+        var peer = registry.find(handle.deviceId)
+        var waits = 0
+        while (peer == null && waits++ < 20) {
+            kotlinx.coroutines.delay(25)
+            peer = registry.find(handle.deviceId)
+        }
+        if (peer == null) return reject(handle, f.session, RejectCode.PEER_GONE, "unknown peer")
         // 同一 nonce 的 HELLO 再次出现（本端已回过 ACK：对端 ACK 丢失、或周期 Beacon 触发重发）：
         // 原样再 ACK 一次，绝不改 session / 状态。必须排在 rememberNonce 之前 ——
         // 同 nonce 第二次出现会被判成重放，而 REJECT 会把已就绪的会话打成 CLOSED。
