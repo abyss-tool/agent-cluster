@@ -23,6 +23,8 @@ data class PeerState(
     val nonce: String? = null,
     val peerNonce: String? = null,
     val agreed: AgreedCapabilities? = null,
+    /** 当前会话建立时本端的卡片摘要：用于判断迟到的 HELLO 是否对应一次真实的卡片变更。 */
+    val sessionLocalDigest: String? = null,
     val leaseUntil: Long = 0L,
     val lastSeen: Long = nowMillis(),
     val latencyMillis: Long = 0L,

@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -231,31 +232,42 @@ class ClusterHandshakeTest {
 
 class HandshakeStressTest {
 
+    private fun ClusterNode.dumpPeers(): String =
+        peers.value.peers.joinToString { "${it.deviceId}:${it.state}:n=${it.nonce?.take(4)}:pn=${it.peerNonce?.take(4)}" }
+
     /** 交错启动 + 随机让出，覆盖「HELLO 先于 Beacon 到达」等竞态；每一轮双方都必须 READY。 */
     @Test
     fun `two nodes converge to READY under staggered starts`() = runBlocking {
-        repeat(25) { round ->
+        repeat(ROUNDS) { round ->
             val bus = InMemoryBus()
             val phone = ClusterNode(phoneCard(), InMemoryTransport(bus))
             val car = ClusterNode(carCard(), InMemoryTransport(bus))
-            if (round % 3 == 0) {
-                phone.start(); kotlinx.coroutines.yield(); car.start()
-            } else if (round % 3 == 1) {
-                car.start(); kotlinx.coroutines.yield(); phone.start()
-            } else {
-                phone.start(); car.start()
+            val events = java.util.Collections.synchronizedList(ArrayList<String>())
+            val c1 = launch { phone.events.collect { events += "[phone] ${it.kind} ${it.deviceId ?: "-"} ${it.message}" } }
+            val c2 = launch { car.events.collect { events += "[car] ${it.kind} ${it.deviceId ?: "-"} ${it.message}" } }
+            when (round % 3) {
+                0 -> { phone.start(); yield(); car.start() }
+                1 -> { car.start(); yield(); phone.start() }
+                else -> { phone.start(); car.start() }
             }
             try {
-                assertNotNull(phone.awaitPeerReady("car_headunit_01", timeout = 5_000), "round $round: phone not READY")
-                assertNotNull(car.awaitPeerReady("phone_01", timeout = 5_000), "round $round: car not READY")
+                val p = phone.awaitPeerReady("car_headunit_01", timeout = 5_000)
+                val c = car.awaitPeerReady("phone_01", timeout = 5_000)
+                assertNotNull(p, "round $round: phone not READY; phone.peers=${phone.dumpPeers()} car.peers=${car.dumpPeers()} events=${events.take(12)}")
+                assertNotNull(c, "round $round: car not READY; phone.peers=${phone.dumpPeers()} car.peers=${car.dumpPeers()} events=${events.take(12)}")
                 // 不论谁先发起握手，两边的路由视图都必须是「对端能承接什么」
                 assertEquals(listOf("document-ocr"), phone.peerOf("car_headunit_01")?.agreed?.skillIds, "round $round: phone view")
                 assertTrue(car.peerOf("phone_01")?.agreed?.skillIds.isNullOrEmpty(), "round $round: car view")
             } finally {
+                c1.cancel(); c2.cancel()
                 phone.stop()
                 car.stop()
             }
         }
+    }
+
+    private companion object {
+        const val ROUNDS = 60
     }
 }
 

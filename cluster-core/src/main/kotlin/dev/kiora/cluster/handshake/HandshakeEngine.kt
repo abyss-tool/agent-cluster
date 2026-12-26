@@ -6,6 +6,8 @@ import dev.kiora.cluster.model.*
 import dev.kiora.cluster.trust.TrustPolicy
 import dev.kiora.cluster.transport.PeerHandle
 import dev.kiora.cluster.wire.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 /** 纯逻辑状态机：不碰 IO，产出 Send / Emit 动作交给 ClusterNode 执行。 */
@@ -19,6 +21,13 @@ class HandshakeEngine(
     private val localCard: AgentCard get() = cardProvider()
     private val localId: String get() = localCard.device.deviceId
 
+    /**
+     * 握手状态机的串行化锁。Beacon 与帧由 ClusterNode 在不同协程里投递，引擎里每个入口都是
+     * 「读状态 → 决策 → 写状态」的多步操作；不加锁时两段操作会交错（例如对端刚以 nonce=null
+     * 落表、本端就响应了它的 HELLO，随后另一段又把状态覆盖回 DISCOVERED）。
+     */
+    private val lock = kotlinx.coroutines.sync.Mutex()
+
     sealed interface Action {
         data class Send(val handle: PeerHandle, val frame: ClusterFrame) : Action
         data class Emit(val event: ClusterEvent) : Action
@@ -27,7 +36,11 @@ class HandshakeEngine(
     }
 
     /** 发现（或卡片变更）后由本端发起 HELLO。 */
-    suspend fun onBeacon(beacon: Beacon, handle: PeerHandle): List<Action> {
+    suspend fun onBeacon(beacon: Beacon, handle: PeerHandle): List<Action> = lock.withLock {
+        onBeaconLocked(beacon, handle)
+    }
+
+    private suspend fun onBeaconLocked(beacon: Beacon, handle: PeerHandle): List<Action> {
         if (beacon.deviceId == localId) return emptyList()
         if (beacon.clusterId != localCard.cluster.clusterId) return emptyList()
         if (PROTOCOL_VERSION !in beacon.protocolVersions) return emptyList()
@@ -57,6 +70,7 @@ class HandshakeEngine(
                                 protocolVersions = localCard.capabilities.protocolVersions,
                                 cipherSuites = localCard.capabilities.cipherSuites,
                                 proof = trustPolicy.proof(localCard, nonce),
+                                targetCardDigest = beacon.cardDigest,
                             ),
                         ),
                     ),
@@ -66,12 +80,14 @@ class HandshakeEngine(
 
         val nonce = Ids.new()
         val session = Ids.short("s_")
+        val localDigest = localCard.digest()
         registry.patch(beacon.deviceId) {
             it.copy(
                 state = SessionState.DISCOVERED,
                 sessionId = session,
                 nonce = nonce,
                 peerNonce = null,
+                sessionLocalDigest = localDigest,
             )
         }
         val hello = HelloBody(
@@ -79,6 +95,7 @@ class HandshakeEngine(
             protocolVersions = localCard.capabilities.protocolVersions,
             cipherSuites = localCard.capabilities.cipherSuites,
             proof = trustPolicy.proof(localCard, nonce),
+            targetCardDigest = beacon.cardDigest,
         )
         return listOf(
             Action.Send(
@@ -88,7 +105,11 @@ class HandshakeEngine(
         )
     }
 
-    suspend fun onFrame(handle: PeerHandle, received: ClusterFrame): List<Action> {
+    suspend fun onFrame(handle: PeerHandle, received: ClusterFrame): List<Action> = lock.withLock {
+        onFrameLocked(handle, received)
+    }
+
+    private suspend fun onFrameLocked(handle: PeerHandle, received: ClusterFrame): List<Action> {
         if (received.v != PROTOCOL_VERSION) {
             return reject(handle, received.session, RejectCode.NO_COMMON_VERSION, "frame v=${received.v}")
         }
@@ -112,15 +133,10 @@ class HandshakeEngine(
 
     private suspend fun onHello(handle: PeerHandle, f: ClusterFrame): List<Action> {
         val hello: HelloBody = f.bodyAs()
-        // 对端的 Beacon 与它的 HELLO 可能几乎同时到达，而本端处理两者的协程没有先后保证：
-        // 先给 Beacon 一点时间落表，避免把「还没来得及认识」误判成 PEER_GONE 而互相拒绝。
-        var peer = registry.find(handle.deviceId)
-        var waits = 0
-        while (peer == null && waits++ < 20) {
-            kotlinx.coroutines.delay(25)
-            peer = registry.find(handle.deviceId)
-        }
-        if (peer == null) return reject(handle, f.session, RejectCode.PEER_GONE, "unknown peer")
+        // 对端尚未落表：由 ClusterNode 负责把「先于 Beacon 到达的 HELLO」按序暂存（见 pendingHello），
+        // 这里只在它确实不认识本端时回 PEER_GONE，触发对方重广播。
+        val peer = registry.find(handle.deviceId)
+            ?: return reject(handle, f.session, RejectCode.PEER_GONE, "unknown peer")
         // 同一 nonce 的 HELLO 再次出现（本端已回过 ACK：对端 ACK 丢失、或周期 Beacon 触发重发）：
         // 原样再 ACK 一次，绝不改 session / 状态。必须排在 rememberNonce 之前 ——
         // 同 nonce 第二次出现会被判成重放，而 REJECT 会把已就绪的会话打成 CLOSED。
@@ -138,8 +154,15 @@ class HandshakeEngine(
                 ),
             )
         }
-        // 其余 HELLO 一律视为新一轮握手（例如对端 updateCard 后重新发起）：
-        // 新 nonce 会通过 rememberNonce，按正常流程重建 session。
+        // 已有会话在进行或已就绪时，只有对端看到的本端卡片与当前会话所依据的卡片不同（本端真的
+        // updateCard 了）才接受重新握手；否则这是一次已被取代的旧尝试（例如对端更早发出、
+        // 本端却更晚才处理到的 HELLO），必须忽略，否则会把就绪的会话拉回 CARD_RECEIVED。
+        if (peer.state != SessionState.DISCOVERED && peer.state != SessionState.CLOSED &&
+            hello.targetCardDigest != null && peer.sessionLocalDigest != null &&
+            hello.targetCardDigest == peer.sessionLocalDigest
+        ) {
+            return emptyList()
+        }
         if (peer.beacon.clusterId != localCard.cluster.clusterId) {
             return reject(handle, f.session, RejectCode.CLUSTER_MISMATCH, "clusterId mismatch")
         }
@@ -164,6 +187,7 @@ class HandshakeEngine(
                 nonce = hello.nonce,
                 peerNonce = peerNonce,
                 state = SessionState.CARD_RECEIVED,
+                sessionLocalDigest = localCard.digest(),
                 lastSeen = nowMillis(),
             )
         }

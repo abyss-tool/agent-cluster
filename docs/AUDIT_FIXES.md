@@ -13,6 +13,8 @@
 | P1 | 周期 Beacon 会刷新在途握手的 nonce，迟到的 ACK 被判不匹配而震荡 | 在途期间沿用同一 session + nonce 重发 HELLO（幂等） | `periodic beacon during an in-flight handshake keeps the same nonce` |
 | P1 | 已建立会话收到重放 HELLO 会被 `rememberNonce` 判成重放并打成 CLOSED | 同 nonce 的 HELLO 原样再 ACK，不改 session | `a replayed HELLO never resets…` |
 | P1 | 对端 Beacon 尚未到达时收到 HELLO → `PEER_GONE`，双方可能都停在 CLOSED | `PEER_GONE` 触发立即重广播 Beacon，让对端发现本端后重新握手 | 握手测试多轮（见测试内的重复拓扑） |
+| P0 | 握手状态机无串行化：Beacon 与 HELLO 在不同协程里各自「读状态 → 决策 → 写状态」，会交错出「双方都成为响应方」「就绪会话被拉回 CARD_RECEIVED」等死锁 | `HandshakeEngine` 入口加 Mutex，成为真正的顺序状态机 | `two nodes converge to READY under staggered starts`（60 轮交错启动） |
+| P1 | 先于对端 Beacon 到达的 HELLO 被判 `PEER_GONE`；对端更早发出、本端更晚处理的 HELLO 会拆掉已就绪的会话 | `ClusterNode` 把这类 HELLO 暂存并在 Beacon 落表后按序回放；`HelloBody.targetCardDigest` 让响应方只在卡片真的变化时接受重新握手 | 同上 |
 | P1 | Nearby 只在连接成功时发一次 Beacon，丢一次就永久发现不了 | 按 `beaconIntervalMillis` 向已连接端点重发 | 编译 + Lint（真机行为待验证） |
 | P1 | `dispatch()` 没有 try/finally，取消 / 异常后 `inFlightTasks` 只增不减 | try/finally 统一收尾 | `timeout fails…`、`cancelling the dispatch coroutine…` |
 | P1 | 分片缓冲无超时、无上限 | 抽出 `ChunkAssembler`：30 s 过期淘汰 + 256 个 chunkId 上限 | `stale partial chunks are evicted and bounded` |

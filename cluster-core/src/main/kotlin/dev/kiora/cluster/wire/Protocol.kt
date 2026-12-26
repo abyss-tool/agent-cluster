@@ -108,6 +108,8 @@ data class HelloBody(
     val protocolVersions: List<Int>,
     val cipherSuites: List<String>,
     val proof: String = "",
+    /** 发起方发起握手时看到的本端（响应方）卡片摘要；响应方据此识别「已被取代的旧 HELLO」。 */
+    val targetCardDigest: String? = null,
 )
 
 @Serializable

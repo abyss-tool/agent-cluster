@@ -69,6 +69,13 @@ class ClusterNode(
     private val chunkAssembler = ChunkAssembler()
     private val started = AtomicBoolean(false)
 
+    /**
+     * 先于对端 Beacon 到达的 HELLO 帧暂存区（按设备）。Beacon 与 HELLO 由不同协程处理、没有先后保证；
+     * 若直接交给引擎会判 PEER_GONE 互相拒绝，若在引擎里「等一等」又会让这帧 HELLO 排到本端
+     * 自己发起并已完成的会话之后，把就绪的会话重新拉回 CARD_RECEIVED。按到达顺序回放才不会乱序。
+     */
+    private val pendingHello = ConcurrentHashMap<String, MutableList<Pair<PeerHandle, ClusterFrame>>>()
+
     fun start() {
         if (!started.compareAndSet(false, true)) return
         nodeScope.launch {
@@ -236,6 +243,7 @@ class ClusterNode(
                 if (beacon.deviceId == localId) return@launch
                 if (transport.connect(handle)) {
                     execute(engine.onBeacon(beacon, handle))
+                    drainPendingHello(beacon.deviceId)
                 }
             }.onFailure { emitTransportError(it) }
         }
@@ -246,6 +254,21 @@ class ClusterNode(
             runCatching {
                 val full = feedChunk(incoming) ?: return@launch
                 if (full.to != null && full.to != localId) return@launch
+                if (full.type == FrameType.HELLO && registry.find(handle.deviceId) == null) {
+                    val parked = synchronized(pendingHello) {
+                        val list = pendingHello.getOrPut(handle.deviceId) { mutableListOf() }
+                        list.add(handle to full)
+                        list.size == 1
+                    }
+                    if (parked) {
+                        // 兜底：Beacon 始终不来（例如只有直连链路）时按原流程交给引擎，回 PEER_GONE 让对端重广播
+                        nodeScope.launch {
+                            delay(HELLO_PARK_TIMEOUT_MS)
+                            drainPendingHello(handle.deviceId)
+                        }
+                    }
+                    return@launch
+                }
                 if (isTaskFrame(full.type)) {
                     handleTaskFrame(handle, full)
                 } else {
@@ -255,7 +278,14 @@ class ClusterNode(
         }
     }
 
+    /** Beacon 落表（或超时）后，把暂存的 HELLO 按到达顺序交给引擎。 */
+    private suspend fun drainPendingHello(deviceId: String) {
+        val list = synchronized(pendingHello) { pendingHello.remove(deviceId) } ?: return
+        for ((handle, frame) in list) execute(engine.onFrame(handle, frame))
+    }
+
     override fun onPeerGone(deviceId: String, reason: String) {
+        synchronized(pendingHello) { pendingHello.remove(deviceId) }
         nodeScope.launch {
             registry.remove(deviceId)
             _events.tryEmit(ClusterEvent(EventKind.PEER_LOST, deviceId = deviceId, message = reason))
@@ -414,6 +444,11 @@ class ClusterNode(
                 _events.tryEmit(ClusterEvent(EventKind.PEER_LOST, deviceId = deviceId, message = "lease expired"))
             }
         }
+    }
+
+    private companion object {
+        /** 等待对端 Beacon 落表的上限；超过后仍按 PEER_GONE 流程处理。 */
+        const val HELLO_PARK_TIMEOUT_MS = 1_000L
     }
 
     private fun emitTransportError(error: Throwable) {
